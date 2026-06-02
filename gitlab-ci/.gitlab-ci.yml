@@ -1,0 +1,123 @@
+# ==============================================================================
+# GitLab CI — Build, Test, Scan, Push, Deploy
+# ==============================================================================
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  IMAGE_NAME: $CI_REGISTRY_IMAGE
+  IMAGE_TAG: $CI_COMMIT_SHA
+
+stages:
+  - lint
+  - build
+  - test
+  - security-scan
+  - push
+  - deploy
+
+# ------------------------------------------------------------------------------
+# Lint
+# ------------------------------------------------------------------------------
+lint:dockerfile:
+  stage: lint
+  image: hadolint/hadolint:latest-debian
+  script:
+    - hadolint Dockerfile
+  rules:
+    - changes: [Dockerfile]
+
+lint:code:
+  stage: lint
+  image: python:3.11-slim
+  script:
+    - pip install ruff --quiet
+    - ruff check .
+
+# ------------------------------------------------------------------------------
+# Build
+# ------------------------------------------------------------------------------
+build:image:
+  stage: build
+  image: docker:24
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - |
+      docker build
+        --cache-from $IMAGE_NAME:cache
+        --build-arg BUILDKIT_INLINE_CACHE=1
+        --tag $IMAGE_NAME:$IMAGE_TAG
+        --tag $IMAGE_NAME:cache
+        .
+    - docker push $IMAGE_NAME:$IMAGE_TAG
+    - docker push $IMAGE_NAME:cache
+  variables:
+    DOCKER_BUILDKIT: 1
+
+# ------------------------------------------------------------------------------
+# Test
+# ------------------------------------------------------------------------------
+test:unit:
+  stage: test
+  image: python:3.11-slim
+  script:
+    - pip install -r requirements-dev.txt --quiet
+    - pytest tests/unit/ --junitxml=report.xml --cov=src --cov-report=xml
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    reports:
+      junit: report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+# ------------------------------------------------------------------------------
+# Security Scan
+# ------------------------------------------------------------------------------
+scan:trivy:
+  stage: security-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL $IMAGE_NAME:$IMAGE_TAG
+  allow_failure: false
+
+# ------------------------------------------------------------------------------
+# Push to ECR (production only)
+# ------------------------------------------------------------------------------
+push:ecr:
+  stage: push
+  image: amazon/aws-cli:2
+  script:
+    - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+    - docker tag $IMAGE_NAME:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+    - docker push $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ------------------------------------------------------------------------------
+# Deploy via GitOps (update image tag in manifests repo)
+# ------------------------------------------------------------------------------
+deploy:update-manifest:
+  stage: deploy
+  image: alpine/git:latest
+  script:
+    - git clone https://oauth2:$MANIFESTS_TOKEN@gitlab.com/$MANIFESTS_REPO /tmp/manifests
+    - cd /tmp/manifests
+    - sed -i "s|image:.*|image: $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG|" apps/$APP_NAME/deployment.yaml
+    - git config user.email "ci@company.com"
+    - git config user.name "GitLab CI"
+    - git add -A
+    - git commit -m "ci: update $APP_NAME image to $IMAGE_TAG [skip ci]"
+    - git push
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  environment:
+    name: production
+    url: https://$APP_DOMAIN
